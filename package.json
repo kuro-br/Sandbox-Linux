@@ -1,10 +1,11 @@
 {
-  "name": "arena-render-linux-terminal",
+  "name": "wispterm",
   "version": "1.0.0",
   "private": true,
+  "description": "Terminal Linux via API para Wispbyte — Node.js puro, zero dependências",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=18"
   },
   "scripts": {
     "start": "node server.js"

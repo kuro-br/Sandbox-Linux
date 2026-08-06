@@ -1,499 +1,364 @@
+#!/usr/bin/env node
+/**
+ * WispTerm — Terminal Linux via API para Wispbyte (Pterodactyl)
+ *
+ * Node.js puro, ZERO dependências. Sem rate limit, sem teto de output,
+ * sem timeout padrão, sem limite de concorrência. Único limite: o que a
+ * própria infraestrutura da Wispbyte impõe (RAM/CPU/disco) e a ausência
+ * de root (tudo roda como o usuário do container).
+ *
+ * Endpoints:
+ *   GET  /health                → status simples
+ *   GET  /info                  → informações + linguagens disponíveis
+ *   POST /run                   → executa comando, STREAMING NDJSON
+ *   POST /run?raw=1             → executa comando, espera e devolve texto puro
+ *   GET  /run?cmd=...&raw=1     → atalho para teste rápido no navegador
+ *
+ * Autenticação (opcional): defina a env TOKEN no painel. Se estiver vazia,
+ * o serviço fica aberto. Envie:  Authorization: Bearer SEU_TOKEN
+ */
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve, sep } from "node:path";
 import { timingSafeEqual } from "node:crypto";
+import { statSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve, isAbsolute } from "node:path";
 
 const HOST = "0.0.0.0";
-const PORT = Number(process.env.PORT || 10000);
-const TOKEN_FILE = "/run/arena-terminal/executor-token";
-const WORKSPACE = "/workspace";
-const RUNNER_UID = Number(process.env.RUNNER_UID || 10001);
-const RUNNER_GID = Number(process.env.RUNNER_GID || 10001);
+const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
+const TOKEN = process.env.TOKEN || "";            // opcional (vazio = aberto)
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_MB || 128) * 1024 * 1024; // teto de sanidade do JSON de entrada
+const HOME = homedir();
+const SERVICE = "wispterm";
+const VERSION = "1.0.0";
 
-const BODY_LIMIT_BYTES = 64 * 1024;
-const COMMAND_LIMIT_CHARS = 20_000;
-const OUTPUT_LIMIT_BYTES = Math.min(
-  Number(process.env.MAX_OUTPUT_BYTES || 1_000_000),
-  5_000_000
-);
-const DEFAULT_TIMEOUT_SECONDS = Math.min(
-  Number(process.env.DEFAULT_TIMEOUT_SECONDS || 120),
-  600
-);
-const MAX_TIMEOUT_SECONDS = Math.min(
-  Number(process.env.MAX_TIMEOUT_SECONDS || 300),
-  600
-);
-const MAX_CONCURRENT = Math.min(
-  Math.max(Number(process.env.MAX_CONCURRENT || 1), 1),
-  3
-);
-const RATE_LIMIT_PER_MINUTE = Math.min(
-  Math.max(Number(process.env.RATE_LIMIT_PER_MINUTE || 30), 5),
-  120
-);
+const children = new Set(); // processos em execução (para shutdown limpo)
+const startedAt = Date.now();
 
-const expectedToken = readFileSync(TOKEN_FILE, "utf8").trim();
-const activeExecutions = new Map();
-const completedIds = new Map();
-const requestCounters = new Map();
+/* ------------------------------------------------------------------ */
+/* PATH enriquecido: linguagens instaladas SEM root ficam no home      */
+/* ------------------------------------------------------------------ */
+function isDir(p) {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
 
-const SAFE_BASE_ENV = Object.freeze({
-  PATH: [
-    "/home/runner/.local/bin",
-    "/home/runner/.cargo/bin",
-    "/usr/local/sbin",
-    "/usr/local/bin",
-    "/usr/sbin",
-    "/usr/bin",
-    "/sbin",
-    "/bin"
-  ].join(":"),
-  HOME: "/home/runner",
-  USER: "runner",
-  LOGNAME: "runner",
-  SHELL: "/bin/bash",
-  LANG: "C.UTF-8",
-  LC_ALL: "C.UTF-8",
-  TERM: "xterm-256color",
-  WORKSPACE,
-  CI: "1",
-  FORCE_COLOR: "0"
-});
+function buildPath() {
+  const out = [];
+  // ~/runtimes/<nome>/bin  (instalado pelo install-runtimes.sh)
+  const rt = join(HOME, "runtimes");
+  if (isDir(rt)) {
+    for (const name of readdirSync(rt)) {
+      const b = join(rt, name, "bin");
+      if (isDir(b)) out.push(b);
+    }
+  }
+  // diretórios padrão dos instaladores oficiais (instalam no home, sem root)
+  for (const p of [
+    join(HOME, ".local", "bin"),           // uv, pip --user
+    join(HOME, ".deno", "bin"),            // deno
+    join(HOME, ".bun", "bin"),             // bun
+    join(HOME, ".cargo", "bin"),           // rust/cargo
+  ]) if (isDir(p)) out.push(p);
+  // pythons gerenciados pelo uv: ~/.local/share/uv/python/<versao>/bin
+  const uv = join(HOME, ".local", "share", "uv", "python");
+  if (isDir(uv)) {
+    for (const v of readdirSync(uv)) {
+      const b = join(uv, v, "bin");
+      if (isDir(b)) out.push(b);
+    }
+  }
+  return [...out, process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"].join(":");
+}
 
-function json(response, statusCode, body, extraHeaders = {}) {
+/* ------------------------------------------------------------------ */
+/* Utilitários HTTP                                                    */
+/* ------------------------------------------------------------------ */
+function json(res, status, body, headers = {}) {
   const data = JSON.stringify(body);
-
-  response.writeHead(statusCode, {
+  res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(data),
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Arena-Bridge",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    ...extraHeaders
+    ...headers,
   });
-
-  response.end(data);
+  res.end(data);
 }
 
-function bearerToken(request) {
-  const authorization = request.headers.authorization || "";
-  return authorization.startsWith("Bearer ")
-    ? authorization.slice("Bearer ".length)
-    : "";
+function authorized(req) {
+  if (!TOKEN) return true; // sem token configurado = aberto (uso pessoal)
+  const h = String(req.headers.authorization || "");
+  const given = h.startsWith("Bearer ") ? h.slice(7) : h;
+  const a = Buffer.from(given);
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function tokenMatches(received) {
-  const receivedBuffer = Buffer.from(received);
-  const expectedBuffer = Buffer.from(expectedToken);
-
-  return (
-    receivedBuffer.length === expectedBuffer.length &&
-    timingSafeEqual(receivedBuffer, expectedBuffer)
-  );
+function readBody(req) {
+  return new Promise((resolveBody, rejectBody) => {
+    let settled = false;
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      if (settled) return;
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        settled = true;
+        const err = new Error("Corpo da requisição maior que o limite de sanidade");
+        err.status = 413;
+        rejectBody(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (!settled) { settled = true; resolveBody(Buffer.concat(chunks).toString("utf8")); }
+    });
+    req.on("error", (e) => { if (!settled) { settled = true; rejectBody(e); } });
+  });
 }
 
-function requireAuth(request, response) {
-  if (
-    request.headers["x-arena-bridge"] !== "1" ||
-    !tokenMatches(bearerToken(request))
-  ) {
-    json(response, 401, { ok: false, error: "UNAUTHORIZED" });
-    return false;
-  }
-
-  return true;
+function killChild(child) {
+  try { process.kill(-child.pid, "SIGKILL"); } // grupo inteiro (nada de órfãos)
+  catch { try { child.kill("SIGKILL"); } catch { /* já morreu */ } }
 }
 
-function clientKey(request) {
-  const forwarded = String(request.headers["x-forwarded-for"] || "");
-  return forwarded.split(",")[0].trim() || request.socket.remoteAddress || "unknown";
-}
+/* ------------------------------------------------------------------ */
+/* Execução de comandos                                                */
+/* ------------------------------------------------------------------ */
+function spawnCommand(spec) {
+  const { shell = "bash", command } = spec;
+  const shellArgs = [shell, "-lc", command];
 
-function checkRateLimit(request) {
-  const key = clientKey(request);
-  const minute = Math.floor(Date.now() / 60_000);
-  const current = requestCounters.get(key);
+  // diretório de trabalho: padrão = HOME; cwd relativo resolve contra o HOME
+  let cwd = HOME;
+  if (spec.cwd) cwd = isAbsolute(spec.cwd) ? spec.cwd : resolve(HOME, spec.cwd);
 
-  if (!current || current.minute !== minute) {
-    requestCounters.set(key, { minute, count: 1 });
-    return true;
-  }
-
-  current.count += 1;
-  return current.count <= RATE_LIMIT_PER_MINUTE;
-}
-
-async function readJson(request) {
-  const chunks = [];
-  let total = 0;
-
-  for await (const chunk of request) {
-    total += chunk.length;
-
-    if (total > BODY_LIMIT_BYTES) {
-      throw new Error("BODY_TOO_LARGE");
-    }
-
-    chunks.push(chunk);
-  }
-
-  const raw = Buffer.concat(chunks).toString("utf8");
-
-  try {
-    return JSON.parse(raw);
-  } catch {
-    throw new Error("INVALID_JSON");
-  }
-}
-
-function isPlainObject(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function validateEnvironment(value) {
-  if (value === undefined) return {};
-
-  if (!isPlainObject(value)) {
-    throw new Error("INVALID_ENV");
-  }
-
-  const entries = Object.entries(value);
-  if (entries.length > 40) {
-    throw new Error("TOO_MANY_ENV_VARS");
-  }
-
-  const result = {};
-
-  for (const [key, rawValue] of entries) {
-    if (!/^[A-Z_][A-Z0-9_]{0,63}$/i.test(key)) {
-      throw new Error("INVALID_ENV_NAME");
-    }
-
-    if (/(TOKEN|SECRET|PASSWORD|COOKIE|AUTH|CREDENTIAL|PRIVATE_KEY)/i.test(key)) {
-      throw new Error("SENSITIVE_ENV_NAME_BLOCKED");
-    }
-
-    if (typeof rawValue !== "string" || rawValue.length > 4_000) {
-      throw new Error("INVALID_ENV_VALUE");
-    }
-
-    result[key] = rawValue;
-  }
-
-  return result;
-}
-
-function validateRequest(body) {
-  if (!isPlainObject(body)) throw new Error("INVALID_PAYLOAD");
-
-  if (
-    typeof body.id !== "string" ||
-    !/^[A-Za-z0-9_-]{8,100}$/.test(body.id)
-  ) {
-    throw new Error("INVALID_ID");
-  }
-
-  if (
-    typeof body.command !== "string" ||
-    body.command.trim().length === 0 ||
-    body.command.length > COMMAND_LIMIT_CHARS ||
-    body.command.includes("\0")
-  ) {
-    throw new Error("INVALID_COMMAND");
-  }
-
-  const cwd = body.cwd === undefined ? "." : body.cwd;
-  if (typeof cwd !== "string" || cwd.length > 500 || cwd.includes("\0")) {
-    throw new Error("INVALID_CWD");
-  }
-
-  const resolvedCwd = resolve(WORKSPACE, cwd);
-  if (
-    resolvedCwd !== WORKSPACE &&
-    !resolvedCwd.startsWith(WORKSPACE + sep)
-  ) {
-    throw new Error("CWD_OUTSIDE_WORKSPACE");
-  }
-
-  let timeoutSeconds = Number(
-    body.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS
-  );
-
-  if (!Number.isFinite(timeoutSeconds)) {
-    throw new Error("INVALID_TIMEOUT");
-  }
-
-  timeoutSeconds = Math.max(
-    1,
-    Math.min(Math.floor(timeoutSeconds), MAX_TIMEOUT_SECONDS)
-  );
-
-  return {
-    id: body.id,
-    command: body.command,
-    cwd: resolvedCwd,
-    timeoutSeconds,
-    env: validateEnvironment(body.env)
+  const env = {
+    PATH: buildPath(),
+    HOME,
+    USER: "container",
+    LOGNAME: "container",
+    SHELL: "/bin/bash",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    TERM: "xterm-256color",
+    CI: "1",
+    ...(spec.env || {}),
   };
+
+  const child = spawn(shellArgs[0] === "bash" ? "/bin/bash" : shellArgs[0], shellArgs.slice(1), {
+    cwd,
+    env,
+    detached: true,   // líder de grupo → matamos o grupo inteiro junto
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  if (spec.input != null) child.stdin.write(String(spec.input));
+  child.stdin.end();
+
+  return { child, cwd, started: Date.now() };
 }
 
-function cleanupMaps() {
-  const now = Date.now();
-
-  for (const [id, expiresAt] of completedIds) {
-    if (expiresAt <= now) completedIds.delete(id);
+/* Resposta em streaming NDJSON: {"t":"out"|"err"|"exit"|"error","d":...} */
+function handleRun(req, res, payload, raw) {
+  if (typeof payload !== "object" || payload === null || typeof payload.command !== "string" || !payload.command.trim()) {
+    return json(res, 400, { ok: false, error: 'Campo "command" (string) é obrigatório' });
   }
 
-  for (const [key, value] of requestCounters) {
-    if (value.minute < Math.floor(now / 60_000) - 2) {
-      requestCounters.delete(key);
-    }
-  }
-}
-
-function appendLimited(buffer, chunk, state) {
-  if (state.total >= OUTPUT_LIMIT_BYTES) {
-    state.truncated = true;
-    return buffer;
-  }
-
-  const incoming = Buffer.from(chunk);
-  const remaining = OUTPUT_LIMIT_BYTES - state.total;
-  const accepted = incoming.subarray(0, Math.max(remaining, 0));
-
-  state.total += accepted.length;
-
-  if (accepted.length < incoming.length) {
-    state.truncated = true;
-  }
-
-  return buffer + accepted.toString("utf8");
-}
-
-function terminateProcessGroup(pid, signal = "SIGTERM") {
-  if (!pid) return;
-
+  let child, timer = null, exited = false;
   try {
-    process.kill(-pid, signal);
-  } catch {
-    // O processo ou grupo já pode ter encerrado.
+    ({ child } = spawnCommand(payload));
+  } catch (e) {
+    return json(res, 500, { ok: false, error: `Falha ao iniciar: ${e.message}` });
   }
-}
+  children.add(child);
 
-function executeCommand(payload) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("/bin/bash", ["--noprofile", "--norc", "-lc", payload.command], {
-      cwd: payload.cwd,
-      uid: RUNNER_UID,
-      gid: RUNNER_GID,
-      detached: true,
-      shell: false,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...SAFE_BASE_ENV,
-        ...payload.env
-      }
-    });
+  const send = (obj) => { if (!res.destroyed) res.write(JSON.stringify(obj) + "\n"); };
+  const finish = () => {
+    if (exited) return;
+    exited = true;
+    children.delete(child);
+    if (timer) clearTimeout(timer);
+    if (!res.destroyed) res.end();
+  };
 
-    activeExecutions.set(payload.id, child);
+  const started = Date.now();
 
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const outputState = { total: 0, truncated: false };
-
-    child.stdout.on("data", (chunk) => {
-      stdout = appendLimited(stdout, chunk, outputState);
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderr = appendLimited(stderr, chunk, outputState);
-    });
-
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      terminateProcessGroup(child.pid, "SIGTERM");
-
-      setTimeout(() => {
-        terminateProcessGroup(child.pid, "SIGKILL");
-      }, 3_000).unref();
-    }, payload.timeoutSeconds * 1_000);
-
-    child.once("error", (error) => {
-      clearTimeout(timeout);
-      activeExecutions.delete(payload.id);
-      rejectPromise(error);
-    });
-
-    child.once("close", (exitCode, signal) => {
-      clearTimeout(timeout);
-      activeExecutions.delete(payload.id);
-
-      // Encerra filhos que tentaram continuar em segundo plano.
-      terminateProcessGroup(child.pid, "SIGTERM");
-
-      resolvePromise({
-        success: exitCode === 0 && !timedOut,
-        exitCode,
-        signal,
-        timedOut,
-        truncated: outputState.truncated,
-        stdout,
-        stderr
+  const rawMode = raw;
+  if (rawMode) {
+    const outBuf = [];
+    child.stdout.on("data", (d) => outBuf.push(d));
+    child.stderr.on("data", (d) => outBuf.push(d));
+    child.on("error", (e) => { if (!exited) { exited = true; children.delete(child); if (timer) clearTimeout(timer); if (!res.destroyed) res.end(`[erro] ${e.message}\n`); } });
+    child.on("close", (code, signal) => {
+      if (exited) return;
+      exited = true;
+      children.delete(child);
+      if (timer) clearTimeout(timer);
+      if (res.destroyed) return; // cliente foi embora — sem resposta possível
+      const body = Buffer.concat(outBuf).toString("utf8");
+      res.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Exit-Code": String(code === null ? (signal ? `signal:${signal}` : "?") : code),
+        "X-Duration-Ms": String(Date.now() - started),
+        "Access-Control-Allow-Origin": "*",
       });
+      res.end(body);
     });
+  } else {
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Access-Control-Allow-Origin": "*",
+    });
+    child.stdout.on("data", (d) => send({ t: "out", d: d.toString("utf8") }));
+    child.stderr.on("data", (d) => send({ t: "err", d: d.toString("utf8") }));
+    child.on("error", (e) => send({ t: "error", message: e.message }));
+    child.on("close", (code, signal) => {
+      if (exited) return;
+      exited = true;
+      children.delete(child);
+      if (timer) clearTimeout(timer);
+      send({ t: "exit", code, signal, durationMs: Date.now() - started });
+      res.end();
+    });
+  }
+
+  // timeout opcional (0 ou ausente = sem limite)
+  if (payload.timeout && Number(payload.timeout) > 0) {
+    timer = setTimeout(() => {
+      if (!rawMode) send({ t: "error", message: `timeout de ${payload.timeout}ms excedido — processo morto` });
+      killChild(child);
+    }, Number(payload.timeout));
+  }
+
+  // se o cliente desconectar, mata o processo (a menos que detach:true)
+  res.on("close", () => {
+    if (!payload.detach && !exited) killChild(child);
   });
 }
 
-const server = http.createServer(async (request, response) => {
-  cleanupMaps();
+/* ------------------------------------------------------------------ */
+/* Informações                                                         */
+/* ------------------------------------------------------------------ */
+const BINARIES = [
+  "node", "npm", "npx", "bun", "deno", "python3", "python", "pip3", "uv",
+  "go", "rustc", "cargo", "java", "javac", "gcc", "g++", "clang", "make",
+  "cmake", "ruby", "php", "lua", "perl", "git", "curl", "wget", "sqlite3",
+  "ffmpeg", "htop", "zip", "unzip", "jq",
+];
 
-  if (request.method === "OPTIONS") {
-    json(response, 204, {});
-    return;
+function scanBinaries() {
+  const pathDirs = buildPath().split(":");
+  const found = {};
+  for (const name of BINARIES) {
+    found[name] = pathDirs.some((d) => isDir(d) && (() => { try { return statSync(join(d, name)).isFile(); } catch { return false; } })());
   }
+  return found;
+}
 
-  if (request.method === "GET" && request.url === "/") {
-    json(response, 200, {
-      ok: true,
-      service: "Arena Render Linux Terminal",
-      version: "1.0.0",
-      message: "Use a extensão Arena Render Terminal para conectar."
+/* ------------------------------------------------------------------ */
+/* Servidor                                                            */
+/* ------------------------------------------------------------------ */
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     });
-    return;
+    return res.end();
   }
 
-  if (request.method === "GET" && request.url === "/health") {
-    json(response, 200, {
-      ok: true,
-      service: "arena-render-linux-terminal",
-      activeExecutions: activeExecutions.size
+  if (!authorized(req)) return json(res, 401, { ok: false, error: "UNAUTHORIZED" });
+
+  if (req.method === "GET" && url.pathname === "/health") {
+    return json(res, 200, {
+      ok: true, service: SERVICE, version: VERSION, pid: process.pid,
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      running: children.size, node: process.version, port: PORT,
     });
-    return;
   }
 
-  if (request.method === "GET" && request.url === "/v1/status") {
-    if (!requireAuth(request, response)) return;
+  if (req.method === "GET" && url.pathname === "/info") {
+    return json(res, 200, {
+      ok: true, service: SERVICE, version: VERSION, port: PORT,
+      home: HOME, tokenEnabled: !!TOKEN, pid: process.pid,
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      running: children.size,
+      limits: { rateLimit: null, maxOutputBytes: null, maxTimeoutMs: null, maxConcurrent: null, bodyMaxBytes: MAX_BODY_BYTES },
+      path: buildPath(),
+      languages: scanBinaries(),
+    });
+  }
 
-    json(response, 200, {
-      ok: true,
-      version: "1.0.0",
-      workspace: WORKSPACE,
-      limits: {
-        maxConcurrent: MAX_CONCURRENT,
-        maxTimeoutSeconds: MAX_TIMEOUT_SECONDS,
-        maxOutputBytes: OUTPUT_LIMIT_BYTES,
-        maxCommandChars: COMMAND_LIMIT_CHARS
+  if (url.pathname === "/run") {
+    if (req.method === "GET") {
+      const cmd = url.searchParams.get("cmd");
+      if (!cmd) return json(res, 400, { ok: false, error: "Faltou ?cmd=..." });
+      const payload = { command: cmd };
+      const cwd = url.searchParams.get("cwd");
+      if (cwd) payload.cwd = cwd;
+      return handleRun(req, res, payload, true);
+    }
+    if (req.method === "POST") {
+      let body;
+      try { body = await readBody(req); }
+      catch (e) { return json(res, e.status || 400, { ok: false, error: e.message }); }
+      let payload;
+      try { payload = body.trim() ? JSON.parse(body) : {}; }
+      catch { return json(res, 400, { ok: false, error: "JSON inválido no corpo" }); }
+      const raw = url.searchParams.get("raw") === "1" || String(req.headers.accept || "").includes("text/plain");
+      return handleRun(req, res, payload, raw);
+    }
+    return json(res, 405, { ok: false, error: "Método não permitido" });
+  }
+
+  if (req.method === "GET" && url.pathname === "/") {
+    return json(res, 200, {
+      ok: true, service: SERVICE, version: VERSION, message: "Terminal Linux via API para Wispbyte",
+      endpoints: {
+        "GET /health": "status",
+        "GET /info": "info + linguagens disponíveis",
+        "POST /run": '{"command":"ls -la"} — streaming NDJSON',
+        "POST /run?raw=1": "mesmo, mas espera e devolve texto puro",
+        "GET /run?cmd=...": "atalho para teste rápido no navegador",
       },
-      runtimes: [
-        "bash/sh",
-        "Node.js/npm/npx",
-        "Python 3/pip/venv",
-        "C/C++/make/cmake",
-        "Java 17",
-        "Go",
-        "Rust/Cargo",
-        "Ruby",
-        "PHP",
-        "Perl",
-        "Lua 5.4"
-      ],
-      internetAccess: true
+      docs: "Veja o README.md do repositório para o passo a passo completo",
     });
-    return;
   }
 
-  if (request.method === "POST" && request.url === "/v1/execute") {
-    if (!requireAuth(request, response)) return;
-
-    if (!checkRateLimit(request)) {
-      json(response, 429, { ok: false, error: "RATE_LIMITED" });
-      return;
-    }
-
-    if (activeExecutions.size >= MAX_CONCURRENT) {
-      json(response, 429, { ok: false, error: "EXECUTOR_BUSY" });
-      return;
-    }
-
-    try {
-      const body = await readJson(request);
-      const payload = validateRequest(body);
-
-      if (completedIds.has(payload.id) || activeExecutions.has(payload.id)) {
-        json(response, 409, { ok: false, error: "DUPLICATE_ID" });
-        return;
-      }
-
-      completedIds.set(payload.id, Date.now() + 15 * 60_000);
-      const startedAt = Date.now();
-      const result = await executeCommand(payload);
-
-      json(response, result.success ? 200 : 422, {
-        ok: result.success,
-        id: payload.id,
-        durationMs: Date.now() - startedAt,
-        ...result
-      });
-    } catch (error) {
-      const code = error instanceof Error ? error.message : "UNKNOWN_ERROR";
-
-      const status =
-        code === "BODY_TOO_LARGE" ? 413 :
-        code.startsWith("INVALID") ||
-        code.startsWith("CWD_") ||
-        code.startsWith("TOO_") ||
-        code.startsWith("SENSITIVE_") ? 400 :
-        500;
-
-      json(response, status, { ok: false, error: code });
-    }
-
-    return;
-  }
-
-  if (request.method === "POST" && request.url === "/v1/cancel") {
-    if (!requireAuth(request, response)) return;
-
-    try {
-      const body = await readJson(request);
-      const id = body?.id;
-      const child = typeof id === "string" ? activeExecutions.get(id) : null;
-
-      if (!child) {
-        json(response, 404, { ok: false, error: "EXECUTION_NOT_FOUND" });
-        return;
-      }
-
-      terminateProcessGroup(child.pid, "SIGTERM");
-      json(response, 200, { ok: true, id, cancelled: true });
-    } catch (error) {
-      json(response, 400, {
-        ok: false,
-        error: error instanceof Error ? error.message : "INVALID_REQUEST"
-      });
-    }
-
-    return;
-  }
-
-  json(response, 404, { ok: false, error: "NOT_FOUND" });
+  return json(res, 404, { ok: false, error: "Não encontrado" });
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Arena Render Linux Terminal ouvindo em http://${HOST}:${PORT}`);
-  console.log(`Workspace dos comandos: ${WORKSPACE}`);
-  console.log(`Tempo máximo por execução: ${MAX_TIMEOUT_SECONDS}s`);
-  console.log("Acesso externo exige Bearer token e X-Arena-Bridge: 1.");
+  console.log(`[${SERVICE}] v${VERSION} ouvindo em http://${HOST}:${PORT}`);
+  console.log(`[${SERVICE}] TOKEN: ${TOKEN ? "ativado (Authorization: Bearer <token>)" : "desativado (serviço aberto)"}`);
+  console.log(`[${SERVICE}] PATH: ${buildPath()}`);
 });
+
+server.on("error", (e) => {
+  if (e.code === "EADDRINUSE") {
+    console.error(`[${SERVICE}] ERRO: porta ${PORT} já está em uso. Defina a env PORT no painel da Wispbyte.`);
+    process.exit(1);
+  }
+  throw e;
+});
+
+// Shutdown limpo: mata todos os comandos em execução
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  process.on(sig, () => {
+    console.log(`[${SERVICE}] recebido ${sig}, matando ${children.size} processo(s)...`);
+    for (const c of children) killChild(c);
+    process.exit(0);
+  });
+}

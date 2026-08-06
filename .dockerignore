@@ -1,7 +1,0 @@
-.git
-.gitignore
-extension
-README.md
-*.zip
-node_modules
-.env
