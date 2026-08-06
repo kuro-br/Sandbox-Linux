@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: arena-render-linux-terminal
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: EXECUTOR_TOKEN
+        sync: false
+      - key: DEFAULT_TIMEOUT_SECONDS
+        value: "120"
+      - key: MAX_TIMEOUT_SECONDS
+        value: "300"
+      - key: MAX_OUTPUT_BYTES
+        value: "1000000"
+      - key: MAX_CONCURRENT
+        value: "1"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "30"
+    healthCheckPath: /health
