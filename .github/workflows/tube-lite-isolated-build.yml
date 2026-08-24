@@ -54,7 +54,9 @@ jobs:
         run: |
           cp Tube-Lite/app/build/outputs/apk/debug/app-debug.apk Tube-Lite.apk
           unzip -t Tube-Lite.apk
-          apksigner verify --verbose --print-certs Tube-Lite.apk
+          APKSIGNER_PATH="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          test -n "$APKSIGNER_PATH"
+          "$APKSIGNER_PATH" verify --verbose --print-certs Tube-Lite.apk
           sha256sum Tube-Lite.apk > Tube-Lite.apk.sha256
 
       - name: Enable Android emulator acceleration
