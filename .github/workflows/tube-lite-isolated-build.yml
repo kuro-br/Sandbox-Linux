@@ -75,14 +75,16 @@ jobs:
             adb shell monkey -p app.tubelite.player.debug -c android.intent.category.LAUNCHER 1
             sleep 8
             adb shell pidof app.tubelite.player.debug
-            python3 -c 'import re,subprocess; data=subprocess.check_output(["adb","shell","uiautomator","dump","/dev/tty"],text=True); assert "tubelite_navigation_shorts" in data and "action_tubelite_profile" in data, data; item=re.search(r"resource-id=\"app.tubelite.player.debug:id/action_tubelite_profile\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"",data); assert item, data; x1,y1,x2,y2=map(int,item.groups()); subprocess.check_call(["adb","shell","input","tap",str((x1+x2)//2),str((y1+y2)//2)])'
+            python3 -c 'import re,subprocess; subprocess.check_call(["adb","shell","uiautomator","dump","/sdcard/tubelite-window.xml"],stdout=subprocess.DEVNULL); data=subprocess.check_output(["adb","shell","cat","/sdcard/tubelite-window.xml"],text=True); assert "tubelite_navigation_shorts" in data and "action_tubelite_profile" in data, data; item=re.search(r"resource-id=\"app.tubelite.player.debug:id/action_tubelite_profile\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"",data); assert item, data; x1,y1,x2,y2=map(int,item.groups()); subprocess.check_call(["adb","shell","input","tap",str((x1+x2)//2),str((y1+y2)//2)])'
             sleep 2
-            adb shell uiautomator dump /dev/tty | grep -q 'Continue without signing in'
+            adb shell uiautomator dump /sdcard/tubelite-window.xml >/dev/null
+            adb shell cat /sdcard/tubelite-window.xml | grep -q 'Continue without signing in'
             adb shell input keyevent 4
-            python3 -c 'import re,subprocess; data=subprocess.check_output(["adb","shell","uiautomator","dump","/dev/tty"],text=True); item=re.search(r"resource-id=\"app.tubelite.player.debug:id/tubelite_navigation_shorts\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"",data); assert item, data; x1,y1,x2,y2=map(int,item.groups()); subprocess.check_call(["adb","shell","input","tap",str((x1+x2)//2),str((y1+y2)//2)])'
+            python3 -c 'import re,subprocess; subprocess.check_call(["adb","shell","uiautomator","dump","/sdcard/tubelite-window.xml"],stdout=subprocess.DEVNULL); data=subprocess.check_output(["adb","shell","cat","/sdcard/tubelite-window.xml"],text=True); item=re.search(r"resource-id=\"app.tubelite.player.debug:id/tubelite_navigation_shorts\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"",data); assert item, data; x1,y1,x2,y2=map(int,item.groups()); subprocess.check_call(["adb","shell","input","tap",str((x1+x2)//2),str((y1+y2)//2)])'
             sleep 8
             adb shell pidof app.tubelite.player.debug
-            adb shell uiautomator dump /dev/tty | grep -q 'tubelite_shorts_pager'
+            adb shell uiautomator dump /sdcard/tubelite-window.xml >/dev/null
+            adb shell cat /sdcard/tubelite-window.xml | grep -q 'tubelite_shorts_pager'
 
       - name: Upload installable APK
         uses: actions/upload-artifact@v7
