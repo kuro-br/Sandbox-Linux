@@ -14,7 +14,7 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout isolated build branch
@@ -25,7 +25,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -37,7 +36,7 @@ jobs:
         run: |
           git clone https://github.com/TeamNewPipe/NewPipe.git Tube-Lite
           cd Tube-Lite
-          git checkout 906bd08681cab39031d996ddb6afcf12ef49db0a
+          git checkout -B master 906bd08681cab39031d996ddb6afcf12ef49db0a
           unzip -o ../Tube-Lite-overlay.zip
           chmod +x gradlew
 
@@ -57,6 +56,23 @@ jobs:
           unzip -t Tube-Lite.apk
           apksigner verify --verbose --print-certs Tube-Lite.apk
           sha256sum Tube-Lite.apk > Tube-Lite.apk.sha256
+
+      - name: Enable Android emulator acceleration
+        run: |
+          sudo chmod 666 /dev/kvm || true
+
+      - name: Install and launch on Android 15
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb install -r Tube-Lite.apk
+            adb shell monkey -p app.tubelite.player.debug -c android.intent.category.LAUNCHER 1
+            sleep 8
+            adb shell pidof app.tubelite.player.debug
 
       - name: Upload installable APK
         uses: actions/upload-artifact@v7
