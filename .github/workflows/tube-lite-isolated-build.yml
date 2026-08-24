@@ -63,6 +63,16 @@ jobs:
         run: |
           sudo chmod 666 /dev/kvm || true
 
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Tube-Lite-Adaptive-APK
+          path: |
+            Tube-Lite.apk
+            Tube-Lite.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Install and launch on Android 15
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -72,6 +82,7 @@ jobs:
           disable-animations: true
           script: |
             adb install -r Tube-Lite.apk
+            adb shell pm grant app.tubelite.player.debug android.permission.POST_NOTIFICATIONS
             adb shell monkey -p app.tubelite.player.debug -c android.intent.category.LAUNCHER 1
             sleep 8
             adb shell pidof app.tubelite.player.debug
@@ -85,13 +96,3 @@ jobs:
             adb shell pidof app.tubelite.player.debug
             adb shell uiautomator dump /sdcard/tubelite-window.xml >/dev/null
             adb shell cat /sdcard/tubelite-window.xml | grep -q 'tubelite_shorts_pager'
-
-      - name: Upload installable APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: Tube-Lite-Adaptive-APK
-          path: |
-            Tube-Lite.apk
-            Tube-Lite.apk.sha256
-          if-no-files-found: error
-          retention-days: 30
