@@ -1,0 +1,66 @@
+name: Tube Lite isolated APK build
+
+on:
+  push:
+    branches:
+      - tube-lite-build-20260824
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout isolated build branch
+        uses: actions/checkout@v6
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 37 platform
+        run: sdkmanager "platforms;android-37"
+
+      - name: Prepare Tube Lite source
+        run: |
+          git clone https://github.com/TeamNewPipe/NewPipe.git Tube-Lite
+          cd Tube-Lite
+          git checkout 906bd08681cab39031d996ddb6afcf12ef49db0a
+          unzip -o ../Tube-Lite-overlay.zip
+          chmod +x gradlew
+
+      - name: Run unit tests and build APK
+        working-directory: Tube-Lite
+        run: >-
+          ./gradlew testDebugUnitTest assembleDebug
+          -DskipFormatKtlint=true
+          -x runCheckstyle
+          -x runKtlint
+          -x checkDependenciesOrder
+          --stacktrace
+
+      - name: Verify and prepare APK
+        run: |
+          cp Tube-Lite/app/build/outputs/apk/debug/app-debug.apk Tube-Lite.apk
+          unzip -t Tube-Lite.apk
+          apksigner verify --verbose --print-certs Tube-Lite.apk
+          sha256sum Tube-Lite.apk > Tube-Lite.apk.sha256
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Tube-Lite-Adaptive-APK
+          path: |
+            Tube-Lite.apk
+            Tube-Lite.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
